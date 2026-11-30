@@ -314,78 +314,56 @@ func readID3v2Frames(r io.Reader, offset uint, h *id3v2Header) (map[string]inter
 			return nil, err
 		}
 
-		// There can be multiple tag with the same name. Append a number to the
-		// name if there is more than one.
-		rawName := name
-		if _, ok := result[rawName]; ok {
-			for i := 0; ok; i++ {
-				rawName = name + "_" + strconv.Itoa(i)
-				_, ok = result[rawName]
-			}
+		v, err := parseID3v2FrameValue(name, b, h.Version)
+		if err != nil {
+			return nil, err
 		}
-
-		switch {
-		case name == "TXXX" || name == "TXX":
-			t, err := readTextWithDescrFrame(b, false, true) // no lang, but enc
-			if err != nil {
-				return nil, err
-			}
-			result[rawName] = t
-
-		case name[0] == 'T':
-			txt, err := readTFrame(b)
-			if err != nil {
-				return nil, err
-			}
-			result[rawName] = txt
-
-		case name == "UFID" || name == "UFI":
-			t, err := readUFID(b)
-			if err != nil {
-				return nil, err
-			}
-			result[rawName] = t
-
-		case name == "WXXX" || name == "WXX":
-			t, err := readTextWithDescrFrame(b, false, false) // no lang, no enc
-			if err != nil {
-				return nil, err
-			}
-			result[rawName] = t
-
-		case name[0] == 'W':
-			txt, err := readWFrame(b)
-			if err != nil {
-				return nil, err
-			}
-			result[rawName] = txt
-
-		case name == "COMM" || name == "COM" || name == "USLT" || name == "ULT":
-			t, err := readTextWithDescrFrame(b, true, true) // both lang and enc
-			if err != nil {
-				return nil, fmt.Errorf("could not read %q (%q): %v", name, rawName, err)
-			}
-			result[rawName] = t
-
-		case name == "APIC":
-			p, err := readAPICFrame(b)
-			if err != nil {
-				return nil, err
-			}
-			result[rawName] = p
-
-		case name == "PIC":
-			p, err := readPICFrame(b)
-			if err != nil {
-				return nil, err
-			}
-			result[rawName] = p
-
-		default:
-			result[rawName] = b
-		}
+		result[uniqueFrameName(result, name)] = v
 	}
 	return result, nil
+}
+
+// parseID3v2FrameValue parses the body of a single ID3v2 frame into its typed
+// representation. Frames without specific handling are returned as raw bytes.
+func parseID3v2FrameValue(name string, b []byte, version Format) (interface{}, error) {
+	switch {
+	case name == "TXXX" || name == "TXX":
+		return readTextWithDescrFrame(b, false, true) // no lang, but enc
+
+	case name[0] == 'T':
+		return readTFrame(b)
+
+	case name == "UFID" || name == "UFI":
+		return readUFID(b)
+
+	case name == "WXXX" || name == "WXX":
+		return readTextWithDescrFrame(b, false, false) // no lang, no enc
+
+	case name[0] == 'W':
+		return readWFrame(b)
+
+	case name == "COMM" || name == "COM" || name == "USLT" || name == "ULT":
+		t, err := readTextWithDescrFrame(b, true, true) // both lang and enc
+		if err != nil {
+			return nil, fmt.Errorf("could not read %q: %v", name, err)
+		}
+		return t, nil
+
+	case name == "APIC":
+		return readAPICFrame(b)
+
+	case name == "PIC":
+		return readPICFrame(b)
+
+	case name == "CHAP":
+		return readCHAPFrame(b, version)
+
+	case name == "CTOC":
+		return readCTOCFrame(b, version)
+
+	default:
+		return b, nil
+	}
 }
 
 type unsynchroniser struct {
@@ -429,12 +407,18 @@ func ReadID3v2Tags(r io.ReadSeeker) (Metadata, error) {
 	if err != nil {
 		return nil, err
 	}
-	return metadataID3v2{header: h, frames: f}, nil
+
+	chapters, toc, err := buildChapterIndex(f)
+	if err != nil {
+		return nil, fmt.Errorf("id3v2 chapters: %v", err)
+	}
+
+	return metadataID3v2{header: h, frames: f, chapters: chapters, toc: toc}, nil
 }
 
 var id3v2genreRe = regexp.MustCompile(`(.*[^(]|.* |^)\(([0-9]+)\) *(.*)$`)
 
-//  id3v2genre parse a id3v2 genre tag and expand the numeric genres
+// id3v2genre parse a id3v2 genre tag and expand the numeric genres
 func id3v2genre(genre string) string {
 	c := true
 	for c {

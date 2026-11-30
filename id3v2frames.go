@@ -100,6 +100,8 @@ var id3v22Frames = map[string]string{
 var id3v23Frames = map[string]string{
 	"AENC": "Audio encryption]",
 	"APIC": "Attached picture",
+	"CHAP": "Chapter",
+	"CTOC": "Table of contents",
 	"COMM": "Comments",
 	"COMR": "Commercial frame",
 	"ENCR": "Encryption method registration",
@@ -182,6 +184,9 @@ var id3v24Frames = map[string]string{
 	"AENC": "Audio encryption",
 	"APIC": "Attached picture",
 	"ASPI": "Audio seek point index",
+
+	"CHAP": "Chapter",
+	"CTOC": "Table of contents",
 
 	"COMM": "Comments",
 	"COMR": "Commercial frame",
