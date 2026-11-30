@@ -41,6 +41,37 @@ type Metadata interface {
 }
 ```
 
+## Merged ID3v1/ID3v2 tags
+
+Many MP3 files carry both an ID3v2 tag at the start and an ID3v1 tag at the end.
+`ReadFrom` only reads the first tag it finds, so an empty artist (or any other
+missing field) in ID3v2 cannot be filled in from the older trailing tag.
+`ReadMergedID3Tags` reads both versions and merges them field by field:
+
+```go
+m, err := tag.ReadMergedID3Tags(f) // requires an ID3v2 tag at the start
+if err != nil {
+	log.Fatal(err) // a corrupted ID3v2 tag is always reported, never masked
+}
+
+m.HasID3v1()          // false when the file has no trailing ID3v1 tag (not an error)
+m.Artist()            // non-empty ID3v2 value wins, otherwise the ID3v1 value is used
+m.Source(tag.FieldArtist) // tag.TagSourceV2, TagSourceV1, TagSourceBoth or TagSourceNone
+m.Conflicts()         // fields whose two values differed (ID3v2 still wins)
+```
+
+Merge rules, applied per field:
+
+- A non-empty ID3v2 value always wins; empty strings and zero numbers count as
+  missing, so the ID3v1 value fills the gap.
+- When both tags carry different usable values, the ID3v2 value is used and the
+  field is listed by `Conflicts()`. Conflicts are data, not errors.
+- A missing ID3v1 tag is fine; a missing or corrupted ID3v2 tag returns an
+  error and never silently falls back to ID3v1.
+- Fields that only exist in ID3v2 (album artist, composer, disc, lyrics,
+  picture) are passed through unchanged. `ReadFrom` keeps its original
+  behaviour.
+
 ## Audio Data Checksum (SHA1)
 
 This package also provides a metadata-invariant checksum for audio files: only the audio data is used to
