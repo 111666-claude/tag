@@ -17,6 +17,15 @@ var (
 	opusTagsPrefix      = []byte("OpusTags")
 )
 
+// Errors returned when reading Ogg containers.
+var (
+	// ErrOGGStreamNotFound is returned by ReadOGGStreamTags when the requested
+	// serial number does not identify a logical stream in the container.
+	ErrOGGStreamNotFound = errors.New("ogg: logical stream not found")
+
+	errOGGBadSequence = errors.New("ogg: page sequence number out of order")
+)
+
 var oggCRC32Poly04c11db7 = oggCRCTable(0x04c11db7)
 
 type crc32Table [256]uint32
@@ -57,27 +66,56 @@ type oggPageHeader struct {
 	Segments        uint8
 }
 
-type oggDemuxer struct {
-	packetBufs map[uint32]*bytes.Buffer
+const (
+	oggFlagContinued = 0x01
+	oggFlagBOS       = 0x02
+	oggFlagEOS       = 0x04
+)
+
+// oggPacket is a reassembled Ogg packet together with the serial number of
+// the logical stream it belongs to.
+type oggPacket struct {
+	serial uint32
+	data   []byte
 }
 
-// Read ogg packets, can return empty slice of packets and nil err
-// if more data is needed
-func (o *oggDemuxer) Read(r io.Reader) ([][]byte, error) {
-	headerBuf := &bytes.Buffer{}
+// oggStreamState tracks the reassembly state of a single logical stream.
+type oggStreamState struct {
+	// nextSeq is the sequence number expected on the next page of the stream.
+	nextSeq uint32
+	// buf holds the (possibly multi-page) packet currently being reassembled.
+	buf *bytes.Buffer
+	// started reports whether the stream has been seen at all (its BOS page
+	// or, for a continuation, a referenced partial packet).
+	started bool
+	// ended reports that an EOS page has been consumed.
+	ended bool
+}
+
+type oggDemuxer struct {
+	streams map[uint32]*oggStreamState
+}
+
+// readOGGPage reads and validates a single Ogg page from r. It returns the
+// page header (with its original CRC value), the lacing segment table and the
+// raw page body. An error is returned for malformed page headers or CRC
+// failures: callers must not treat any data from a page whose CRC failed as
+// belonging to any logical stream.
+func readOGGPage(r io.Reader) (oggPageHeader, []byte, []byte, error) {
 	var oh oggPageHeader
+	headerBuf := &bytes.Buffer{}
 	if err := binary.Read(io.TeeReader(r, headerBuf), binary.LittleEndian, &oh); err != nil {
-		return nil, err
+		return oh, nil, nil, err
 	}
 
-	if bytes.Compare(oh.Magic[:], []byte("OggS")) != 0 {
+	if !bytes.Equal(oh.Magic[:], []byte("OggS")) {
 		// TODO: seek for syncword?
-		return nil, errors.New("expected 'OggS'")
+		return oh, nil, nil, errors.New("expected 'OggS'")
 	}
 
 	segmentTable := make([]byte, oh.Segments)
 	if _, err := io.ReadFull(r, segmentTable); err != nil {
-		return nil, err
+		return oh, nil, nil, err
 	}
 	var segmentsSize int64
 	for _, s := range segmentTable {
@@ -85,7 +123,7 @@ func (o *oggDemuxer) Read(r io.Reader) ([][]byte, error) {
 	}
 	segmentsData := make([]byte, segmentsSize)
 	if _, err := io.ReadFull(r, segmentsData); err != nil {
-		return nil, err
+		return oh, nil, nil, err
 	}
 
 	headerBytes := headerBuf.Bytes()
@@ -98,69 +136,165 @@ func (o *oggDemuxer) Read(r io.Reader) ([][]byte, error) {
 	crc = oggCRCUpdate(crc, oggCRC32Poly04c11db7, segmentTable)
 	crc = oggCRCUpdate(crc, oggCRC32Poly04c11db7, segmentsData)
 	if crc != oh.CRC {
-		return nil, fmt.Errorf("expected crc %x != %x", oh.CRC, crc)
+		return oh, nil, nil, fmt.Errorf("expected crc %x != %x", oh.CRC, crc)
 	}
 
-	if o.packetBufs == nil {
-		o.packetBufs = map[uint32]*bytes.Buffer{}
+	return oh, segmentTable, segmentsData, nil
+}
+
+// Read reads one Ogg page from r, reassembles its packets while keeping the
+// serial number of the owning logical stream attached to every packet, and
+// returns the completed packets (which may be empty when the page only carries
+// a continuation of a multi-page packet). Multi-page packets are kept in a
+// per-serial buffer so interleaved pages from other serials can never be mixed
+// into them. A non-nil error is returned on malformed pages, CRC failures,
+// missing continuations or out-of-order sequence numbers.
+func (o *oggDemuxer) Read(r io.Reader) ([]oggPacket, error) {
+	oh, segmentTable, segmentsData, err := readOGGPage(r)
+	if err != nil {
+		return nil, err
 	}
 
-	var packetBuf *bytes.Buffer
-	continued := oh.Flags&0x1 != 0
+	if o.streams == nil {
+		o.streams = map[uint32]*oggStreamState{}
+	}
+
+	st, ok := o.streams[oh.SerialNumber]
+	if !ok {
+		st = &oggStreamState{}
+		o.streams[oh.SerialNumber] = st
+	}
+
+	continued := oh.Flags&oggFlagContinued != 0
+	bos := oh.Flags&oggFlagBOS != 0
+	eos := oh.Flags&oggFlagEOS != 0
+
+	switch {
+	case bos:
+		// A BOS page starts (or restarts, in a chained stream) the logical
+		// stream: any earlier reassembly state for this serial is discarded,
+		// and sequence numbering starts again at the BOS page's number.
+		*st = oggStreamState{started: true, nextSeq: oh.SequenceNumber + 1}
+		if continued {
+			return nil, fmt.Errorf("ogg: BOS page for stream %d is marked as a continuation", oh.SerialNumber)
+		}
+	case continued && !st.started:
+		return nil, fmt.Errorf("could not find continued packet %d", oh.SerialNumber)
+	case !continued && !st.started:
+		// First page seen for this serial without a BOS flag: accept it and
+		// begin sequence tracking from this page.
+		st.started = true
+		st.nextSeq = oh.SequenceNumber + 1
+	default:
+		if st.ended {
+			return nil, fmt.Errorf("ogg: page for ended stream %d", oh.SerialNumber)
+		}
+		if oh.SequenceNumber != st.nextSeq {
+			return nil, fmt.Errorf("%w: stream %d expected page %d, got %d",
+				errOGGBadSequence, oh.SerialNumber, st.nextSeq, oh.SequenceNumber)
+		}
+		st.nextSeq++
+	}
+
 	if continued {
-		if b, ok := o.packetBufs[oh.SerialNumber]; ok {
-			packetBuf = b
-		} else {
+		if st.buf == nil {
 			return nil, fmt.Errorf("could not find continued packet %d", oh.SerialNumber)
 		}
 	} else {
-		packetBuf = &bytes.Buffer{}
+		// A fresh packet starts on this page; abandon any dangling partial
+		// packet left over from an earlier interrupted continuation.
+		st.buf = &bytes.Buffer{}
 	}
 
-	var packets [][]byte
+	var packets []oggPacket
 	var p int
 	for _, s := range segmentTable {
-		packetBuf.Write(segmentsData[p : p+int(s)])
+		st.buf.Write(segmentsData[p : p+int(s)])
 		if s < 255 {
-			packets = append(packets, packetBuf.Bytes())
-			packetBuf = &bytes.Buffer{}
+			packets = append(packets, oggPacket{
+				serial: oh.SerialNumber,
+				data:   st.buf.Bytes(),
+			})
+			st.buf = &bytes.Buffer{}
 		}
 		p += int(s)
 	}
 
-	o.packetBufs[oh.SerialNumber] = packetBuf
+	if eos {
+		// The stream is finished; drop any reassembly state. A later BOS page
+		// (chained stream reusing the serial) starts cleanly.
+		st.buf = nil
+		st.ended = true
+	}
 
 	return packets, nil
 }
 
-// ReadOGGTags reads OGG metadata from the io.ReadSeeker, returning the resulting
+// ReadOGGTags reads OGG metadata from the io.Reader, returning the resulting
 // metadata in a Metadata implementation, or non-nil error if there was a problem.
+// In a container that multiplexes or chains several logical streams, tags from
+// the first logical stream carrying a Vorbis comment or Opus tags packet are
+// returned; use ReadOGGStreamTags to select a specific stream by serial number.
 // See http://www.xiph.org/vorbis/doc/Vorbis_I_spec.html
 // and http://www.xiph.org/ogg/doc/framing.html for details.
 // For Opus see https://tools.ietf.org/html/rfc7845
 func ReadOGGTags(r io.Reader) (Metadata, error) {
+	return readOGGTags(r, 0, false)
+}
+
+// ReadOGGStreamTags reads OGG metadata for the logical stream identified by
+// serial. Pages belonging to other interleaved or chained logical streams are
+// skipped, and multi-page comment packets are reassembled from pages carrying
+// the same serial number, so tags can never be reported from the wrong stream.
+// It returns ErrOGGStreamNotFound if no stream with the given serial number is
+// present. CRC failures, bad page ordering and truncated comment packets are
+// reported as errors instead of falling back to another stream's tags.
+func ReadOGGStreamTags(r io.Reader, serial uint32) (Metadata, error) {
+	return readOGGTags(r, serial, true)
+}
+
+func readOGGTags(r io.Reader, serial uint32, selectSerial bool) (Metadata, error) {
 	od := &oggDemuxer{}
+	seenSerial := false
 	for {
-		bs, err := od.Read(r)
+		packets, err := od.Read(r)
 		if err != nil {
+			if selectSerial && err == io.EOF && !seenSerial {
+				return nil, ErrOGGStreamNotFound
+			}
 			return nil, err
 		}
 
-		for _, b := range bs {
-			switch {
-			case bytes.HasPrefix(b, vorbisCommentPrefix):
-				m := &metadataOGG{
-					newMetadataVorbis(),
-				}
-				err = m.readVorbisComment(bytes.NewReader(b[len(vorbisCommentPrefix):]))
-				return m, err
-			case bytes.HasPrefix(b, opusTagsPrefix):
-				m := &metadataOGG{
-					newMetadataVorbis(),
-				}
-				err = m.readVorbisComment(bytes.NewReader(b[len(opusTagsPrefix):]))
-				return m, err
+		// Record the stream's presence at page level so a stream whose pages
+		// contain no completed comment packet still counts as existing.
+		if selectSerial {
+			if st, ok := od.streams[serial]; ok && st.started {
+				seenSerial = true
 			}
+		}
+
+		for _, p := range packets {
+			if selectSerial && p.serial != serial {
+				continue
+			}
+
+			var prefix []byte
+			switch {
+			case bytes.HasPrefix(p.data, vorbisCommentPrefix):
+				prefix = vorbisCommentPrefix
+			case bytes.HasPrefix(p.data, opusTagsPrefix):
+				prefix = opusTagsPrefix
+			default:
+				continue
+			}
+
+			m := &metadataOGG{
+				newMetadataVorbis(),
+			}
+			if err := m.readVorbisComment(bytes.NewReader(p.data[len(prefix):])); err != nil {
+				return nil, err
+			}
+			return m, nil
 		}
 	}
 }
