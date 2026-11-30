@@ -96,4 +96,25 @@ func printMetadata(m tag.Metadata) {
 	fmt.Printf(" Picture: %v\n", m.Picture())
 	fmt.Printf(" Lyrics: %v\n", m.Lyrics())
 	fmt.Printf(" Comment: %v\n", m.Comment())
+
+	if cp, ok := m.(tag.CueSheetProvider); ok {
+		if cs := cp.CueSheet(); cs != nil {
+			printCueSheet(cs)
+		}
+	}
+}
+
+func printCueSheet(cs *tag.CueSheet) {
+	fmt.Printf(" Cue Sheet: catalog %q, lead-in %d samples, CD-DA %v, %d tracks\n",
+		cs.MediaCatalogNumber, cs.LeadInSamples, cs.IsCD, len(cs.Tracks))
+	for _, t := range cs.Tracks {
+		kind := ""
+		if t.IsLeadOut {
+			kind = " (lead-out)"
+		}
+		fmt.Printf("  Track %d at sample %d, ISRC %q%s\n", t.Number, t.Offset, t.ISRC, kind)
+		for _, ix := range t.Indexes {
+			fmt.Printf("   Index %d: offset %d (absolute %d)\n", ix.Number, ix.Offset, ix.AbsoluteOffset)
+		}
+	}
 }

@@ -42,6 +42,35 @@ type Metadata interface {
 }
 ```
 
+## FLAC CUE Sheet
+
+FLAC files may carry a `CUESHEET` metadata block describing the track and index
+layout of a whole-album stream (for example a live recording or a CD image).
+These blocks are read-only and exposed separately from `Metadata`, via the
+`CueSheetProvider` interface:
+
+```go
+m, err := tag.ReadFrom(f) // or tag.ReadFLACTags(f)
+if err != nil {
+	log.Fatal(err)
+}
+if cp, ok := m.(tag.CueSheetProvider); ok && cp.CueSheet() != nil {
+	cs := cp.CueSheet()
+	for _, t := range cs.Tracks {
+		log.Printf("track %d at sample %d (ISRC %q)", t.Number, t.Offset, t.ISRC)
+		for _, ix := range t.Indexes {
+			log.Printf("  index %d: offset %d, absolute %d", ix.Number, ix.Offset, ix.AbsoluteOffset)
+		}
+	}
+}
+```
+
+`tag.ReadFLACCueSheet(f)` returns just the cue sheet (or `tag.ErrNoCueSheet`).
+Index offsets are relative to the track start; `AbsoluteOffset` is relative to
+the start of the FLAC audio stream. Parsing is bounded by the block's declared
+length, and malformed counts, reserved fields or truncated data are reported
+with the offending block offset.
+
 ## Audio Data Checksum (SHA1)
 
 This package also provides a metadata-invariant checksum for audio files: only the audio data is used to
