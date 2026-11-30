@@ -64,7 +64,16 @@ func (m *metadataVorbis) readVorbisComment(r io.Reader) error {
 		if err != nil {
 			return err
 		}
-		m.readPictureBlock(bytes.NewReader(data))
+		// Picture data embedded in a comment is self-describing: its own
+		// lengths must be consistent and must consume all of the decoded data.
+		pr := newLimitedReader(bytes.NewReader(data), len(data))
+		if err := m.readPictureBlock(pr); err != nil {
+			return err
+		}
+		if pr.remaining != 0 {
+			return fmt.Errorf("vorbis: picture block declared %d bytes but %d bytes were used: %w",
+				len(data), len(data)-pr.remaining, ErrBlockLengthMismatch)
+		}
 	}
 
 	return nil
@@ -129,8 +138,10 @@ func (m *metadataVorbis) readPictureBlock(r io.Reader) error {
 	if err != nil {
 		return err
 	}
-	data := make([]byte, dataLen)
-	_, err = io.ReadFull(r, data)
+	if dataLen < 0 {
+		return fmt.Errorf("invalid picture data length: %d", dataLen)
+	}
+	data, err := readBytes(r, uint(dataLen))
 	if err != nil {
 		return err
 	}

@@ -6,6 +6,7 @@ package tag
 
 import (
 	"errors"
+	"fmt"
 	"io"
 )
 
@@ -55,10 +56,20 @@ type metadataFLAC struct {
 	*metadataVorbis
 }
 
+// isShortRead reports whether err indicates the stream ended before the
+// requested number of bytes could be read.
+func isShortRead(err error) bool {
+	return err == io.EOF || err == io.ErrUnexpectedEOF || errors.Is(err, ErrBlockTruncated)
+}
+
 func (m *metadataFLAC) readFLACMetadataBlock(r io.ReadSeeker) (last bool, err error) {
 	blockHeader, err := readBytes(r, 1)
 	if err != nil {
-		return
+		if err == io.EOF {
+			// The stream ended without a block carrying the last-metadata flag.
+			return false, ErrInvalidLastBlock
+		}
+		return false, err
 	}
 
 	if getBit(blockHeader[0], 7) {
@@ -68,20 +79,48 @@ func (m *metadataFLAC) readFLACMetadataBlock(r io.ReadSeeker) (last bool, err er
 
 	blockLen, err := readInt(r, 3)
 	if err != nil {
-		return
+		if isShortRead(err) {
+			return false, ErrBlockTruncated
+		}
+		return false, err
+	}
+	// readInt(3) yields 0..2^24-1, so the block length is always in range.
+
+	bt := blockType(blockHeader[0])
+	if bt == 127 {
+		return false, errors.New("flac: invalid metadata block type 127")
 	}
 
-	switch blockType(blockHeader[0]) {
+	// All block payload reads go through a reader bounded to the declared block
+	// length, so a corrupt inner length (or an oversized picture) can never
+	// consume bytes belonging to the next metadata block or the audio frames.
+	block := newLimitedReader(r, blockLen)
+
+	switch bt {
 	case vorbisCommentBlock:
-		err = m.readVorbisComment(r)
+		err = m.readVorbisComment(block)
 
 	case pictureBlock:
-		err = m.readPictureBlock(r)
+		err = m.readPictureBlock(block)
 
 	default:
-		_, err = r.Seek(int64(blockLen), io.SeekCurrent)
+		_, err = io.CopyN(io.Discard, block, int64(blockLen))
 	}
-	return
+	if err != nil {
+		if isShortRead(err) {
+			err = ErrBlockTruncated
+		}
+		return last, fmt.Errorf("flac: reading metadata block type %d: %w", bt, err)
+	}
+
+	if block.remaining != 0 {
+		// The block payload left bytes unused: its internal lengths are
+		// inconsistent with the declared block length.
+		used := blockLen - block.remaining
+		return last, fmt.Errorf("flac: metadata block type %d declared %d bytes but only %d were used: %w",
+			bt, blockLen, used, ErrBlockLengthMismatch)
+	}
+	return last, nil
 }
 
 func (m *metadataFLAC) FileType() FileType {
