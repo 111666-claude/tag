@@ -5,6 +5,8 @@
 package tag
 
 import (
+	"bytes"
+	"compress/zlib"
 	"errors"
 	"fmt"
 	"io"
@@ -239,6 +241,11 @@ func readID3v2Frames(r io.Reader, offset uint, h *id3v2Header) (map[string]inter
 		var name string
 		var size, headerSize uint
 		var flags *id3v2FrameFlags
+		// decompressedSize is the expected size of the frame data once
+		// decompressed, carried by the "data length indicator" (ID3v2.4)
+		// or the 4-byte size prefix of compressed frames (ID3v2.3).
+		var decompressedSize uint
+		var hasDecompressedSize bool
 
 		switch h.Version {
 		case ID3v2_2:
@@ -283,10 +290,17 @@ func readID3v2Frames(r io.Reader, offset uint, h *id3v2Header) (map[string]inter
 			if flags.Compression {
 				switch h.Version {
 				case ID3v2_3:
-					// No data length indicator defined.
-					if _, err := read7BitChunkedUint(r, 4); err != nil { // read 4
+					// ID3v2.3 compressed frames are prefixed with a 4-byte
+					// big-endian (non-synchsafe) decompressed size, included
+					// in the frame size.
+					if size < 4 {
+						return nil, fmt.Errorf("invalid %v compressed frame %q: size %d too small for decompressed length", h.Version, name, size)
+					}
+					decompressedSize, err = readUint(r, 4) // read 4
+					if err != nil {
 						return nil, err
 					}
+					hasDecompressedSize = true
 					size -= 4
 
 				case ID3v2_4:
@@ -305,13 +319,23 @@ func readID3v2Frames(r io.Reader, offset uint, h *id3v2Header) (map[string]inter
 					return nil, fmt.Errorf("data length indicator set but not defined for %v", ID3v2_3)
 				}
 
-				size, err = read7BitChunkedUint(r, 4)
+				// The data length indicator is a 4-byte synchsafe integer
+				// holding the decompressed size, included in the frame size.
+				if size < 4 {
+					return nil, fmt.Errorf("invalid %v frame %q: size %d too small for data length indicator", h.Version, name, size)
+				}
+				decompressedSize, err = read7BitChunkedUint(r, 4)
 				if err != nil { // read 4
 					return nil, err
 				}
+				hasDecompressedSize = true
+				size -= 4
 			}
 
 			if flags.Encryption {
+				if size < 1 {
+					return nil, fmt.Errorf("invalid %v frame %q: size %d too small for encryption method byte", h.Version, name, size)
+				}
 				_, err = readBytes(r, 1) // read 1 byte of encryption method
 				if err != nil {
 					return nil, err
@@ -323,6 +347,16 @@ func readID3v2Frames(r io.Reader, offset uint, h *id3v2Header) (map[string]inter
 		b, err := readBytes(r, size)
 		if err != nil {
 			return nil, err
+		}
+
+		if flags != nil && flags.Compression {
+			if !hasDecompressedSize {
+				return nil, fmt.Errorf("missing decompressed size for compressed %v frame %q", h.Version, name)
+			}
+			b, err = decompressID3v2Frame(b, decompressedSize)
+			if err != nil {
+				return nil, fmt.Errorf("could not decompress %v frame %q: %v", h.Version, name, err)
+			}
 		}
 
 		// There can be multiple tag with the same name. Append a number to the
@@ -399,6 +433,35 @@ func readID3v2Frames(r io.Reader, offset uint, h *id3v2Header) (map[string]inter
 	return result, nil
 }
 
+// maxID3v2DecompressedFrameSize is an upper bound on the declared decompressed
+// size of a compressed ID3v2 frame, guarding against decompression bombs.
+const maxID3v2DecompressedFrameSize = 256 << 20 // 256MB
+
+// decompressID3v2Frame zlib-decompresses the given compressed frame data,
+// verifying that the result is exactly decompressedSize bytes long.
+func decompressID3v2Frame(b []byte, decompressedSize uint) ([]byte, error) {
+	if decompressedSize > maxID3v2DecompressedFrameSize {
+		return nil, fmt.Errorf("declared decompressed size %d exceeds limit %d", decompressedSize, uint(maxID3v2DecompressedFrameSize))
+	}
+
+	zr, err := zlib.NewReader(bytes.NewReader(b))
+	if err != nil {
+		return nil, fmt.Errorf("invalid zlib data: %v", err)
+	}
+	defer zr.Close()
+
+	// Read at most decompressedSize+1 bytes so that data expanding beyond
+	// the declared size is detected rather than unbounded.
+	out, err := io.ReadAll(io.LimitReader(zr, int64(decompressedSize)+1))
+	if err != nil {
+		return nil, fmt.Errorf("error decompressing data: %v", err)
+	}
+	if uint(len(out)) != decompressedSize {
+		return nil, fmt.Errorf("decompressed size mismatch: got %d bytes, expected %d", len(out), decompressedSize)
+	}
+	return out, nil
+}
+
 type unsynchroniser struct {
 	io.Reader
 	ff bool
@@ -445,7 +508,7 @@ func ReadID3v2Tags(r io.ReadSeeker) (Metadata, error) {
 
 var id3v2genreRe = regexp.MustCompile(`(.*[^(]|.* |^)\(([0-9]+)\) *(.*)$`)
 
-//  id3v2genre parse a id3v2 genre tag and expand the numeric genres
+// id3v2genre parse a id3v2 genre tag and expand the numeric genres
 func id3v2genre(genre string) string {
 	c := true
 	for c {
