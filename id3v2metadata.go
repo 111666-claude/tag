@@ -5,6 +5,7 @@
 package tag
 
 import (
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -138,4 +139,39 @@ func (m metadataID3v2) Picture() *Picture {
 		return nil
 	}
 	return v.(*Picture)
+}
+
+// Pictures returns all attached pictures, in the order in which they appear in
+// the file. Later pictures with the same frame name are stored under
+// zero-indexed, numbered keys (see readID3v2Frames), so they are collected by
+// scanning the frame map and sorting by that index.
+func (m metadataID3v2) Pictures() []*Picture {
+	name := frames.Name("picture", m.Format())
+	if name == "" {
+		return nil
+	}
+	var pics []*Picture
+	if p, ok := m.frames[name].(*Picture); ok {
+		pics = append(pics, p)
+	}
+
+	var indexes []int
+	for k, v := range m.frames {
+		if !strings.HasPrefix(k, name+"_") {
+			continue
+		}
+		i, err := strconv.Atoi(k[len(name)+1:])
+		if err != nil {
+			continue
+		}
+		if _, ok := v.(*Picture); !ok {
+			continue
+		}
+		indexes = append(indexes, i)
+	}
+	sort.Ints(indexes)
+	for _, i := range indexes {
+		pics = append(pics, m.frames[name+"_"+strconv.Itoa(i)].(*Picture))
+	}
+	return pics
 }

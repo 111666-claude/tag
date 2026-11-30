@@ -34,6 +34,7 @@ func fuzzIssue73(in []byte) {
 	m.Track()
 	m.Disc()
 	m.Picture()
+	m.Pictures()
 	m.Lyrics()
 
 	Sum(r)

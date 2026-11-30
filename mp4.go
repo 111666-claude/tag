@@ -45,8 +45,18 @@ var atoms = atomNames(map[string]string{
 	"disk":    "disc",
 })
 
-// Detect PNG image if "implicit" class is used
-var pngHeader = []byte{137, 80, 78, 71, 13, 10, 26, 10}
+// Headers used to detect the image format when the "implicit" class is used.
+var (
+	pngHeader  = []byte{137, 80, 78, 71, 13, 10, 26, 10}
+	jpegHeader = []byte{0xFF, 0xD8, 0xFF}
+)
+
+// Classes used by the "data" sub-atoms of a "covr" atom.
+const (
+	covrClassImplicit = 0
+	covrClassJPEG     = 13
+	covrClassPNG      = 14
+)
 
 type atomNames map[string]string
 
@@ -64,6 +74,7 @@ func (f atomNames) Name(n string) []string {
 type metadataMP4 struct {
 	fileType FileType
 	data     map[string]interface{}
+	pictures []*Picture // all pictures from the "covr" atom(s), in file order
 }
 
 // ReadAtoms reads MP4 metadata atoms from the io.ReadSeeker into a Metadata, returning
@@ -77,7 +88,7 @@ func ReadAtoms(r io.ReadSeeker) (Metadata, error) {
 	return m, err
 }
 
-func (m metadataMP4) readAtoms(r io.ReadSeeker) error {
+func (m *metadataMP4) readAtoms(r io.ReadSeeker) error {
 	for {
 		name, size, err := readAtomHeader(r)
 		if err != nil {
@@ -129,7 +140,7 @@ func (m metadataMP4) readAtoms(r io.ReadSeeker) error {
 	}
 }
 
-func (m metadataMP4) readAtomData(r io.ReadSeeker, name string, size uint32, processedData []string) error {
+func (m *metadataMP4) readAtomData(r io.ReadSeeker, name string, size uint32, processedData []string) error {
 	var b []byte
 	var err error
 	var contentType string
@@ -142,6 +153,15 @@ func (m metadataMP4) readAtomData(r io.ReadSeeker, name string, size uint32, pro
 		if err != nil {
 			return err
 		}
+
+		if name == "covr" {
+			// A covr atom may contain any number of data sub-atoms, one per
+			// embedded picture. Parse them all ourselves so that multiple
+			// covers are preserved in file order.
+			m.readCovr(b)
+			return nil
+		}
+
 		if len(b) < 8 {
 			return fmt.Errorf("invalid encoding: expected at least %d bytes, got %d", 8, len(b))
 		}
@@ -177,15 +197,6 @@ func (m metadataMP4) readAtomData(r io.ReadSeeker, name string, size uint32, pro
 		return nil
 	}
 
-	if contentType == "implicit" {
-		if name == "covr" {
-			if bytes.HasPrefix(b, pngHeader) {
-				contentType = "png"
-			}
-			// TODO(dhowden): Detect JPEG formats too (harder).
-		}
-	}
-
 	var data interface{}
 	switch contentType {
 	case "implicit":
@@ -213,6 +224,79 @@ func (m metadataMP4) readAtomData(r io.ReadSeeker, name string, size uint32, pro
 	m.data[name] = data
 
 	return nil
+}
+
+// readCovr parses the data sub-atoms of a covr atom. Each data atom holds one
+// picture; they are appended in the order in which they appear in the atom.
+// Malformed or truncated data sub-atoms are skipped rather than aborting the
+// read, and the first successfully parsed picture is also stored under the
+// legacy "covr" key so that Picture() keeps returning the first cover.
+func (m *metadataMP4) readCovr(b []byte) {
+	for len(b) >= 8 {
+		subSize := binary.BigEndian.Uint32(b[:4])
+		subName := string(b[4:8])
+
+		if subSize < 8 {
+			// Cannot make progress: the remaining bytes cannot be parsed.
+			return
+		}
+		if uint64(subSize) > uint64(len(b)) {
+			// Truncated or out-of-bounds sub-atom: stop here. The covr
+			// payload has already been consumed by the caller, so any
+			// following atoms are still read normally.
+			return
+		}
+
+		sub := b[8:subSize]
+		b = b[subSize:]
+
+		if subName != "data" {
+			continue
+		}
+		if p := parseCovrData(sub); p != nil {
+			m.pictures = append(m.pictures, p)
+			if _, ok := m.data["covr"]; !ok {
+				m.data["covr"] = p
+			}
+		}
+	}
+}
+
+// parseCovrData parses the body (excluding the size and name fields) of a
+// "data" sub-atom inside a covr atom. It returns nil if the image type cannot
+// be determined.
+func parseCovrData(b []byte) *Picture {
+	if len(b) < 8 {
+		// 4 bytes class/flags + 4 bytes locale.
+		return nil
+	}
+	class := getInt(b[1:4])
+	data := b[8:]
+
+	var contentType string
+	switch class {
+	case covrClassJPEG:
+		contentType = "jpeg"
+	case covrClassPNG:
+		contentType = "png"
+	case covrClassImplicit:
+		switch {
+		case bytes.HasPrefix(data, pngHeader):
+			contentType = "png"
+		case bytes.HasPrefix(data, jpegHeader):
+			contentType = "jpeg"
+		default:
+			return nil
+		}
+	default:
+		return nil
+	}
+
+	return &Picture{
+		Ext:      contentType,
+		MIMEType: "image/" + contentType,
+		Data:     data,
+	}
 }
 
 func readAtomHeader(r io.ReadSeeker) (name string, size uint32, err error) {
@@ -369,4 +453,15 @@ func (m metadataMP4) Picture() *Picture {
 	}
 	p, _ := v.(*Picture)
 	return p
+}
+
+// Pictures returns all pictures embedded in the "covr" atom(s), in the order
+// in which they appear in the file. It returns nil if there are none.
+func (m metadataMP4) Pictures() []*Picture {
+	if len(m.pictures) == 0 {
+		return nil
+	}
+	pics := make([]*Picture, len(m.pictures))
+	copy(pics, m.pictures)
+	return pics
 }

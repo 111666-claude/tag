@@ -35,6 +35,7 @@ type Metadata interface {
 	Disc() (int, int) // Number, Total
 
 	Picture() *Picture // Artwork
+	Pictures() []*Picture // All artwork, in file order
 	Lyrics() string
 	Comment() string
 

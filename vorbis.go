@@ -260,3 +260,10 @@ func (m *metadataVorbis) Comment() string {
 func (m *metadataVorbis) Picture() *Picture {
 	return m.p
 }
+
+func (m *metadataVorbis) Pictures() []*Picture {
+	if m.p != nil {
+		return []*Picture{m.p}
+	}
+	return nil
+}

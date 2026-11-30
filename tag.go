@@ -135,6 +135,10 @@ type Metadata interface {
 	// Picture returns a picture, or nil if not available.
 	Picture() *Picture
 
+	// Pictures returns all pictures in the order in which they appear in the
+	// file, or nil if not available.
+	Pictures() []*Picture
+
 	// Lyrics returns the lyrics, or an empty string if unavailable.
 	Lyrics() string
 
