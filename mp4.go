@@ -7,7 +7,6 @@ package tag
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -83,59 +82,114 @@ func ReadAtoms(r io.ReadSeeker) (Metadata, error) {
 	return m, err
 }
 
+const (
+	// atomHeaderSize is the size of a regular (32-bit) atom header.
+	atomHeaderSize = 8
+	// extendedAtomHeaderSize is the size of an atom header with a 64-bit size.
+	extendedAtomHeaderSize = 16
+	// maxAtomDepth is the maximum nesting of known container atoms that we will
+	// follow. This prevents stack exhaustion on maliciously nested input.
+	maxAtomDepth = 100
+	// maxAtomDataSize is the maximum payload size that we will read into memory
+	// for a single tag atom. Larger atoms are rejected instead of allocated.
+	maxAtomDataSize = 64 << 20 // 64MB
+)
+
+// readAtoms reads the atoms in the range starting at the current offset and
+// ending at the end of the underlying reader.
 func (m metadataMP4) readAtoms(r io.ReadSeeker) error {
-	for {
-		name, size, err := readAtomHeader(r)
-		if err != nil {
-			if err == io.EOF {
-				return nil
-			}
-			return err
-		}
-
-		switch name {
-		case "meta":
-			// next_item_id (int32)
-			_, err := readBytes(r, 4)
-			if err != nil {
-				return err
-			}
-			fallthrough
-
-		case "moov", "udta", "ilst":
-			return m.readAtoms(r)
-		}
-
-		_, ok := atoms[name]
-		var data []string
-		if name == "----" {
-			name, data, err = readCustomAtom(r, size)
-			if err != nil {
-				return err
-			}
-
-			if name != "----" {
-				ok = true
-				size = 0 // already read data
-			}
-		}
-
-		if !ok {
-			_, err := r.Seek(int64(size-8), io.SeekCurrent)
-			if err != nil {
-				return err
-			}
-			continue
-		}
-
-		err = m.readAtomData(r, name, size-8, data)
-		if err != nil {
-			return err
-		}
+	start, err := r.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return fmt.Errorf("mp4: determine start offset: %v", err)
 	}
+	end, err := r.Seek(0, io.SeekEnd)
+	if err != nil {
+		return fmt.Errorf("mp4: determine end offset: %v", err)
+	}
+	if end < start {
+		return fmt.Errorf("mp4: invalid range: end offset %d before start offset %d", end, start)
+	}
+	if _, err := r.Seek(start, io.SeekStart); err != nil {
+		return fmt.Errorf("mp4: restore offset %d: %v", start, err)
+	}
+	return m.readAtomRange(r, start, end, 0)
 }
 
-func (m metadataMP4) readAtomData(r io.ReadSeeker, name string, size uint32, processedData []string) error {
+// readAtomRange reads the atoms that exactly fill the byte range [start, end).
+// Each recursion is confined to the range of its parent container, so a nested
+// atom can never read past its parent's boundary.
+func (m metadataMP4) readAtomRange(r io.ReadSeeker, start, end int64, depth int) error {
+	if depth > maxAtomDepth {
+		return fmt.Errorf("mp4: atom nesting at offset %d exceeds the maximum depth of %d", start, maxAtomDepth)
+	}
+
+	pos := start
+	for pos < end {
+		if end-pos < atomHeaderSize {
+			return fmt.Errorf("mp4: %d trailing byte(s) at offset %d: incomplete atom header", end-pos, pos)
+		}
+
+		name, payloadSize, headerSize, err := readAtomHeader(r, pos, end, depth == 0)
+		if err != nil {
+			return err
+		}
+		next := pos + headerSize + payloadSize
+
+		switch name {
+		case "moov", "udta", "ilst":
+			if err := m.readAtomRange(r, pos+headerSize, next, depth+1); err != nil {
+				return err
+			}
+
+		case "meta":
+			// next_item_id (int32) precedes the child atoms.
+			bodyStart := pos + headerSize
+			if next-bodyStart < 4 {
+				return fmt.Errorf("mp4: meta atom at offset %d: payload of %d byte(s) is too short for version/flags", pos, next-bodyStart)
+			}
+			if err := m.readAtomRange(r, bodyStart+4, next, depth+1); err != nil {
+				return err
+			}
+
+		case "----":
+			if payloadSize > maxAtomDataSize {
+				return fmt.Errorf("mp4: ---- atom at offset %d: payload size %d exceeds the maximum of %d bytes", pos, payloadSize, maxAtomDataSize)
+			}
+			customName, data, err := readCustomAtom(r, pos+headerSize, next)
+			if err != nil {
+				return err
+			}
+			if customName != "----" {
+				if err := m.readAtomData(r, customName, 0, data); err != nil {
+					return fmt.Errorf("mp4: atom %q at offset %d: %v", customName, pos, err)
+				}
+			}
+
+		default:
+			if _, ok := atoms[name]; !ok {
+				// Unknown atom: skip its payload without reading it.
+				break
+			}
+			if payloadSize > maxAtomDataSize {
+				return fmt.Errorf("mp4: atom %q at offset %d: payload size %d exceeds the maximum of %d bytes", name, pos, payloadSize, maxAtomDataSize)
+			}
+			if err := m.readAtomData(r, name, payloadSize, nil); err != nil {
+				return fmt.Errorf("mp4: atom %q at offset %d: %v", name, pos, err)
+			}
+		}
+
+		// Always resume from the end of this atom, regardless of how much of it
+		// the handlers above consumed.
+		if _, err := r.Seek(next, io.SeekStart); err != nil {
+			return fmt.Errorf("mp4: seek to offset %d after atom %q: %v", next, name, err)
+		}
+		pos = next
+	}
+
+	return nil
+}
+
+func (m metadataMP4) readAtomData(r io.ReadSeeker, name string, size int64, processedData []string) error {
 	var b []byte
 	var err error
 	var contentType string
@@ -143,6 +197,9 @@ func (m metadataMP4) readAtomData(r io.ReadSeeker, name string, size uint32, pro
 		b = []byte(strings.Join(processedData, ";")) // add delimiter if multiple data fields
 		contentType = "text"
 	} else {
+		if size > maxAtomDataSize {
+			return fmt.Errorf("payload size %d exceeds the maximum of %d bytes", size, maxAtomDataSize)
+		}
 		// read the data
 		b, err = readBytes(r, uint(size))
 		if err != nil {
@@ -221,13 +278,66 @@ func (m metadataMP4) readAtomData(r io.ReadSeeker, name string, size uint32, pro
 	return nil
 }
 
-func readAtomHeader(r io.ReadSeeker) (name string, size uint32, err error) {
-	err = binary.Read(r, binary.BigEndian, &size)
-	if err != nil {
-		return
+// readAtomHeader reads and validates the header of the atom that starts at
+// pos. The atom and its payload must fit entirely within [pos, end). It
+// returns the atom name, the payload size (excluding the header) and the
+// header size (8 for a regular atom, 16 for an atom with a 64-bit size).
+//
+// A size of zero means that the atom extends to the end of the file. That is
+// only legal for a top-level atom, so allowZeroSize must only be set when
+// reading the top-level range.
+func readAtomHeader(r io.ReadSeeker, pos, end int64, allowZeroSize bool) (name string, payloadSize, headerSize int64, err error) {
+	remaining := end - pos
+	if pos < 0 || remaining < atomHeaderSize {
+		return "", 0, 0, fmt.Errorf("mp4: atom at offset %d: only %d byte(s) available, need at least %d for a header", pos, remaining, atomHeaderSize)
 	}
-	name, err = readString(r, 4)
-	return
+
+	if _, err = r.Seek(pos, io.SeekStart); err != nil {
+		return "", 0, 0, fmt.Errorf("mp4: seek to atom offset %d: %v", pos, err)
+	}
+	var b [atomHeaderSize]byte
+	if _, err = io.ReadFull(r, b[:]); err != nil {
+		return "", 0, 0, fmt.Errorf("mp4: read atom header at offset %d: %v", pos, err)
+	}
+	name = string(b[4:])
+	size := binary.BigEndian.Uint32(b[:4])
+
+	switch size {
+	case 0:
+		if !allowZeroSize {
+			return "", 0, 0, fmt.Errorf("mp4: atom %q at offset %d: zero size is only allowed for a top-level atom extending to end of file", name, pos)
+		}
+		return name, remaining - atomHeaderSize, atomHeaderSize, nil
+
+	case 1:
+		// Extended length: the real 64-bit size follows the regular header.
+		if remaining < extendedAtomHeaderSize {
+			return "", 0, 0, fmt.Errorf("mp4: atom %q at offset %d: only %d byte(s) available, need %d for an extended header", name, pos, remaining, extendedAtomHeaderSize)
+		}
+		var ext [8]byte
+		if _, err = io.ReadFull(r, ext[:]); err != nil {
+			return "", 0, 0, fmt.Errorf("mp4: read extended size of atom %q at offset %d: %v", name, pos, err)
+		}
+		extSize := binary.BigEndian.Uint64(ext[:])
+		if extSize < extendedAtomHeaderSize {
+			return "", 0, 0, fmt.Errorf("mp4: atom %q at offset %d: invalid extended size %d (minimum %d)", name, pos, extSize, extendedAtomHeaderSize)
+		}
+		// Compare against the remaining range before converting to int64, so a
+		// huge size cannot overflow or wrap around.
+		if extSize > uint64(remaining) {
+			return "", 0, 0, fmt.Errorf("mp4: atom %q at offset %d: extended size %d extends %d byte(s) past the end of its parent (offset %d)", name, pos, extSize, extSize-uint64(remaining), end)
+		}
+		return name, int64(extSize) - extendedAtomHeaderSize, extendedAtomHeaderSize, nil
+
+	default:
+		if size < atomHeaderSize {
+			return "", 0, 0, fmt.Errorf("mp4: atom %q at offset %d: invalid size %d (minimum %d)", name, pos, size, atomHeaderSize)
+		}
+		if int64(size) > remaining {
+			return "", 0, 0, fmt.Errorf("mp4: atom %q at offset %d: size %d extends %d byte(s) past the end of its parent (offset %d)", name, pos, size, int64(size)-remaining, end)
+		}
+		return name, int64(size) - atomHeaderSize, atomHeaderSize, nil
+	}
 }
 
 // Generic atom.
@@ -235,43 +345,48 @@ func readAtomHeader(r io.ReadSeeker) (name string, size uint32, err error) {
 // We check that mean is "com.apple.iTunes" or others and we use the subname as
 // the name, and move to the data atom.
 // Data atom could have multiple data values, each with a header.
-// If anything goes wrong, we jump at the end of the "----" atom.
-func readCustomAtom(r io.ReadSeeker, size uint32) (_ string, data []string, _ error) {
+// If anything goes wrong, we return an error identifying the offending atom.
+// The sub atoms must fit within the range [start, end) belonging to the ----
+// atom; unknown sub atoms are skipped.
+func readCustomAtom(r io.ReadSeeker, start, end int64) (_ string, data []string, _ error) {
 	subNames := make(map[string]string)
 
-	for size > 8 {
-		subName, subSize, err := readAtomHeader(r)
+	for pos := start; pos < end; {
+		if end-pos < atomHeaderSize {
+			return "", nil, fmt.Errorf("mp4: ---- sub-atom at offset %d: only %d byte(s) available, need at least %d for a header", pos, end-pos, atomHeaderSize)
+		}
+
+		subName, subSize, headerSize, err := readAtomHeader(r, pos, end, false)
 		if err != nil {
 			return "", nil, err
 		}
+		next := pos + headerSize + subSize
 
-		// Remove the size of the atom from the size counter
-		if size >= subSize {
-			size -= subSize
-		} else {
-			return "", nil, errors.New("--- invalid size")
-		}
-
-		b, err := readBytes(r, uint(subSize-8))
-		if err != nil {
-			return "", nil, err
-		}
-
-		if len(b) < 4 {
-			return "", nil, fmt.Errorf("invalid encoding: expected at least %d bytes, got %d", 4, len(b))
-		}
 		switch subName {
-		case "mean", "name":
-			subNames[subName] = string(b[4:])
-		case "data":
-			data = append(data, string(b[4:]))
+		case "mean", "name", "data":
+			if subSize > maxAtomDataSize {
+				return "", nil, fmt.Errorf("mp4: ---- sub-atom %q at offset %d: payload size %d exceeds the maximum of %d bytes", subName, pos, subSize, maxAtomDataSize)
+			}
+			b, err := readBytes(r, uint(subSize))
+			if err != nil {
+				return "", nil, fmt.Errorf("mp4: read ---- sub-atom %q at offset %d: %v", subName, pos, err)
+			}
+			if len(b) < 4 {
+				return "", nil, fmt.Errorf("mp4: ---- sub-atom %q at offset %d: payload of %d byte(s) is too short for version/flags", subName, pos, len(b))
+			}
+			if subName == "data" {
+				data = append(data, string(b[4:]))
+			} else {
+				subNames[subName] = string(b[4:])
+			}
 		}
-	}
 
-	// there should remain only the header size
-	if size != 8 {
-		err := errors.New("---- atom out of bounds")
-		return "", nil, err
+		// Unknown sub atoms are skipped, but always resume at the end of the
+		// sub atom so that its range is consumed exactly once.
+		if _, err := r.Seek(next, io.SeekStart); err != nil {
+			return "", nil, fmt.Errorf("mp4: seek to offset %d after ---- sub-atom %q: %v", next, subName, err)
+		}
+		pos = next
 	}
 
 	if !means[subNames["mean"]] || subNames["name"] == "" || len(data) == 0 {
