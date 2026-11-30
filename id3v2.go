@@ -367,6 +367,13 @@ func readID3v2Frames(r io.Reader, offset uint, h *id3v2Header) (map[string]inter
 			}
 			result[rawName] = t
 
+		case name == "SYLT" || name == "SLT":
+			s, err := readSYLTFrame(b)
+			if err != nil {
+				return nil, fmt.Errorf("could not read %q (%q): %v", name, rawName, err)
+			}
+			result[rawName] = s
+
 		case name == "APIC":
 			p, err := readAPICFrame(b)
 			if err != nil {

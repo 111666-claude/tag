@@ -100,6 +100,14 @@ func (m metadataDSF) Lyrics() string {
 	return m.id3.Lyrics()
 }
 
+func (m metadataDSF) SynchronizedLyrics() []*SynchronizedLyrics {
+	id3, ok := m.id3.(SynchronizedLyricsMetadata)
+	if !ok {
+		return nil
+	}
+	return id3.SynchronizedLyrics()
+}
+
 func (m metadataDSF) Comment() string {
 	return m.id3.Comment()
 }
